@@ -771,8 +771,12 @@ const makeDocker = (options: DockerOptions) =>
         Effect.scoped,
       );
 
+    // `container inspect` and `service inspect` print the resolved environment,
+    // secret values included, so the raw output must not reach the Debug run
+    // log: log a copy with every `Env` value masked instead.
     const runInspect = <T>(args: Array<string>) =>
-      run(args).pipe(
+      run(args, undefined, (stream) => stream).pipe(
+        Effect.tap((result) => Effect.logDebug(redactInspectEnv(result.stdout))),
         Effect.map((result) => {
           const [item] = JSON.parse(result.stdout) as T[];
           return item;
@@ -1238,6 +1242,40 @@ export const dockerPhysicalName = (
  * therefore reports nothing but its exit code when only `stderr` is kept.
  * Keep both, the reason first, so the error says why the build failed.
  */
+/**
+ * Masks the values of every `Env` list (`["KEY=value", ...]`) in `docker
+ * inspect` JSON output: a container's `Config.Env`, a service's
+ * `Spec.TaskTemplate.ContainerSpec.Env`. Names are kept so the log still shows
+ * which variables are set. Output that is not JSON is not echoed at all.
+ *
+ * @internal exported for tests.
+ */
+export const redactInspectEnv = (stdout: string): string => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return `<docker inspect output omitted: ${stdout.length} characters, not JSON>`;
+  }
+  const redact = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(redact);
+    if (value === null || typeof value !== "object") return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        key === "Env" && Array.isArray(item)
+          ? item.map((entry) =>
+              typeof entry === "string" && entry.includes("=")
+                ? `${entry.slice(0, entry.indexOf("="))}=<redacted>`
+                : entry,
+            )
+          : redact(item),
+      ]),
+    );
+  };
+  return JSON.stringify(redact(parsed), null, 2);
+};
+
 const failureOutput = (stderr: string, stdout: string) => {
   const output = [stderr, stdout].filter((text) => text.length > 0);
   return output.length > 0 ? output.join("\n") : "the command wrote no output.";

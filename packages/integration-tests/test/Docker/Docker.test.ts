@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { Docker, DockerLive, dockerLive } from "@alchemy.run/docker";
-import type { RegistryCredentials } from "@alchemy.run/docker/Docker";
+import { redactInspectEnv, type RegistryCredentials } from "@alchemy.run/docker/Docker";
 import { classifyDockerRegistryError } from "@alchemy.run/docker/RegistryError";
 import { assert, expect, layer } from "@alchemy.run/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -8,9 +9,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import { PlatformError, SystemError } from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
+import * as References from "effect/References";
 import * as TestClock from "effect/testing/TestClock";
 import { authenticatedRegistry, scopedBuildx } from "./Runtime.ts";
 
@@ -479,5 +482,73 @@ describe("Docker.image", (it) => {
         expect(out.stdout.trim()).toBe("secondary");
       }),
     { tags: ["unit", "provider:docker", "local"] },
+  );
+});
+
+// `docker inspect` prints a container's resolved environment, secret values
+// included; the Debug run log must only ever see the names.
+describe("Docker inspect output in the Debug log", (it) => {
+  it.effect(
+    "masks every Env value and keeps the rest",
+    () =>
+      Effect.sync(() => {
+        const output = JSON.stringify([
+          {
+            Name: "/app",
+            Config: { Env: ["TOKEN=s3cr3t=with=equals", "PATH=/usr/bin", "NO_VALUE"] },
+            Spec: { TaskTemplate: { ContainerSpec: { Env: ["API_KEY=k3y"] } } },
+          },
+        ]);
+        const logged = redactInspectEnv(output);
+        expect(logged).not.toContain("s3cr3t");
+        expect(logged).not.toContain("k3y");
+        expect(JSON.parse(logged)).toEqual([
+          {
+            Name: "/app",
+            Config: { Env: ["TOKEN=<redacted>", "PATH=<redacted>", "NO_VALUE"] },
+            Spec: { TaskTemplate: { ContainerSpec: { Env: ["API_KEY=<redacted>"] } } },
+          },
+        ]);
+        expect(redactInspectEnv("TOKEN=s3cr3t")).not.toContain("s3cr3t");
+      }),
+    { tags: ["unit", "provider:docker", "local"] },
+  );
+
+  it.effect(
+    "never writes a container's environment values to the log",
+    () =>
+      Effect.gen(function* () {
+        const docker = yield* Docker;
+        const name = "alchemy-test-inspect-env-redaction";
+        const secret = "inspect-env-secret-0123456789";
+        yield* docker.container.remove(name, true).pipe(Effect.ignore);
+        yield* Effect.addFinalizer(() => docker.container.remove(name, true).pipe(Effect.ignore));
+        // `--env NAME` takes the value from the CLI's environment, as Docker.Container does.
+        yield* Effect.sync(() =>
+          execFileSync(
+            "docker",
+            ["container", "create", "--name", name, "--env", "SECRET_TOKEN", "alpine:3.22", "true"],
+            { env: { ...process.env, SECRET_TOKEN: secret }, stdio: "ignore" },
+          ),
+        );
+
+        const lines: string[] = [];
+        const logger = Logger.make<unknown, void>((options) => {
+          lines.push(JSON.stringify(options.message));
+        });
+        const info = yield* docker.container
+          .inspect(name)
+          .pipe(
+            Effect.provide(Logger.layer([logger])),
+            Effect.provideService(References.MinimumLogLevel, "Debug"),
+          );
+        const logs = lines.join("\n");
+
+        // The caller still gets the real values; only the log is masked.
+        expect(info.Config.Env).toContain(`SECRET_TOKEN=${secret}`);
+        expect(logs).toContain("SECRET_TOKEN=<redacted>");
+        expect(logs).not.toContain(secret);
+      }),
+    { tags: ["provider:docker", "local"], timeout: 120_000 },
   );
 });
